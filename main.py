@@ -2,9 +2,10 @@ import numpy as np
 import pandas as pd
 from imblearn import FunctionSampler
 from imblearn.pipeline import Pipeline
+from sklearn.base import clone
 from sklearn.feature_selection import SelectPercentile, f_classif
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score, make_scorer,
                              precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 from sklearn.preprocessing import FunctionTransformer, RobustScaler, StandardScaler
@@ -12,7 +13,6 @@ from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 
 def filter_outliers(x, y):
-    """Chỉ lọc hàng trên phần dữ liệu dùng để fit."""
     q1, q3 = x.quantile(0.25), x.quantile(0.75)
     iqr = q3 - q1
     outliers = (x < q1 - 1.5 * iqr) | (x > q3 + 1.5 * iqr)
@@ -39,8 +39,7 @@ def scaler_name(step):
     return 'Không chuẩn hóa' if step == 'passthrough' else type(step).__name__
 
 
-def print_comparison(search):
-    # Mỗi ô là Recall CV trung bình cao nhất trong nhóm cấu hình tương ứng.
+def print_comparison(search, metric):
     table = pd.DataFrame(search.cv_results_)
     table['Chuẩn hóa'] = table['param_scale'].map(scaler_name)
     table['FE'] = table['param_features'].map(
@@ -48,16 +47,14 @@ def print_comparison(search):
     )
     comparison = table.pivot_table(index=['Chuẩn hóa', 'FE'],
                                    columns='param_select__percentile',
-                                   values='mean_test_score', aggfunc='max')
+                                   values=f'mean_test_{metric}', aggfunc='max')
     comparison.columns.name = 'Giữ lại (%)'
-    print('\nRecall CV tốt nhất theo chuẩn hóa, FE và tỷ lệ giữ đặc trưng:')
+    print(f'\n{metric} CV tốt nhất theo chuẩn hóa, FE và tỷ lệ giữ đặc trưng:')
     print(comparison.round(4).to_string())
 
 
-def print_configuration(search, x_train):
-    params = search.best_params_
-    steps = search.best_estimator_.named_steps
-    # Một dòng là đủ để lấy tên và thứ tự cột sau khi điền thiếu và FE.
+def print_configuration(params, fitted, x_train):
+    steps = fitted.named_steps
     example = steps['impute'].transform(x_train.iloc[:1])
     use_fe = params['features'] != 'passthrough'
     if use_fe:
@@ -96,7 +93,7 @@ def main():
         'select__percentile': [50, 75, 100],
     }
     models = {
-        'decision_tree': (DecisionTreeClassifier(random_state=42), {
+        'decision_tree': (DecisionTreeClassifier(criterion="entropy",random_state=42), {
             'model__max_depth': [3, 5, 7],
             'model__min_samples_leaf': [1, 5, 10],
             'model__class_weight': [None, 'balanced'],
@@ -109,7 +106,13 @@ def main():
     }
 
     rows = []
-    searches = {}
+    configurations = {}
+    scoring = {
+        'accuracy': 'accuracy',
+        'precision': make_scorer(precision_score, zero_division=0),
+        'recall': 'recall',
+        'f1': 'f1',
+    }
     for name, (model, model_grid) in models.items():
         pipeline = Pipeline([
             ('outliers', 'passthrough'),
@@ -125,44 +128,53 @@ def main():
 
         search = GridSearchCV(
             pipeline, param_grid,
-            scoring='recall', cv=cv, refit=True, n_jobs=-1, error_score='raise',
+            scoring=scoring, cv=cv, refit=False, n_jobs=-1, error_score='raise',
         )
         print(f'\n=== {name} ===', flush=True)
         search.fit(x_train, y_train)
-        searches[name] = search
-        print_comparison(search)
+        cv_results = search.cv_results_
+        for metric in scoring:
+            print_comparison(search, metric)
+            scores = cv_results[f'mean_test_{metric}']
+            index = scores.argmax()
+            params = cv_results['params'][index]
+            best = clone(pipeline.set_params(**params)).fit(x_train, y_train)
+            configurations[name, metric] = (params, best)
+            pred = best.predict(x_test)
+            score = (best.predict_proba(x_test)[:, 1] if name == 'decision_tree'
+                     else best.decision_function(x_test))
+            use_outliers = params['outliers'] != 'passthrough'
+            train_rows = len(filter_outliers(x_train, y_train)[0]) if use_outliers else len(x_train)
 
-        best = search.best_estimator_
-        pred = best.predict(x_test)
-        score = (best.predict_proba(x_test)[:, 1] if name == 'decision_tree'
-                 else best.decision_function(x_test))
-        params = search.best_params_
-        use_outliers = params['outliers'] != 'passthrough'
-        train_rows = len(filter_outliers(x_train, y_train)[0]) if use_outliers else len(x_train)
-
-        print('\nCấu hình tốt nhất theo recall CV:')
-        print_configuration(search, x_train)
-        print('Confusion matrix [[TN, FP], [FN, TP]]:')
-        print(confusion_matrix(y_test, pred, labels=[0, 1]))
-        rows.append({
-            'model': name,
-            'train_rows': train_rows,
-            'recall_cv': search.best_score_,
-            'recall_cv_std': search.cv_results_['std_test_score'][search.best_index_],
-            'accuracy_test': accuracy_score(y_test, pred),
-            'precision_test': precision_score(y_test, pred, zero_division=0),
-            'recall_test': recall_score(y_test, pred, zero_division=0),
-            'f1_test': f1_score(y_test, pred, zero_division=0),
-            'roc_auc_test': roc_auc_score(y_test, score),
-        })
+            print(f'\nCấu hình tốt nhất theo {metric} CV:')
+            print_configuration(params, best, x_train)
+            print('Confusion matrix [[TN, FP], [FN, TP]]:')
+            print(confusion_matrix(y_test, pred, labels=[0, 1]))
+            rows.append({
+                'criterion': metric,
+                'model': name,
+                'train_rows': train_rows,
+                'criterion_cv_mean': scores[index],
+                'criterion_cv_std': cv_results[f'std_test_{metric}'][index],
+                'accuracy_test': accuracy_score(y_test, pred),
+                'precision_test': precision_score(y_test, pred, zero_division=0),
+                'recall_test': recall_score(y_test, pred),
+                'f1_test': f1_score(y_test, pred, zero_division=0),
+                'roc_auc_test': roc_auc_score(y_test, score),
+            })
 
     results = pd.DataFrame(rows)
     print('\n', results.round(4).to_string(index=False), sep='')
-    winner = results.loc[results['recall_cv'].idxmax(), 'model']
-    winning_search = searches[winner]
-    print(f'\n=== Mô hình tốt nhất theo Recall CV: {winner} ===')
-    print(f'Recall CV trung bình: {winning_search.best_score_:.4f}')
-    print_configuration(winning_search, x_train)
+    for metric in scoring:
+        candidates = results[results['criterion'] == metric]
+        top_score = candidates['criterion_cv_mean'].max()
+        winners = candidates.loc[candidates['criterion_cv_mean'] == top_score, 'model']
+        print(f'\n=== Mô hình tốt nhất theo {metric} CV: {", ".join(winners)} ===')
+        print(f'{metric} CV trung bình: {top_score:.4f}')
+        for name in winners:
+            print(name)
+            params, fitted = configurations[name, metric]
+            print_configuration(params, fitted, x_train)
 
 
 if __name__ == '__main__':
