@@ -6,7 +6,7 @@ from sklearn.base import clone
 from sklearn.feature_selection import SelectPercentile, f_classif
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score, make_scorer,
-                             precision_score, recall_score, roc_auc_score)
+                             precision_score, recall_score)
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 from sklearn.preprocessing import FunctionTransformer, RobustScaler, StandardScaler
 from sklearn.svm import SVC
@@ -83,7 +83,7 @@ def main():
     x_train, x_test, y_train, y_test = train_test_split(
         x, y, test_size=0.2, stratify=y, random_state=42
     )
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42) #shuffle: trộn dataset ngẫu nhiên và giữ tỉ lệ lớp khi chia fold
 
     preprocessing_grid = {
         'outliers': ['passthrough', FunctionSampler(func=filter_outliers, validate=False)],
@@ -96,11 +96,11 @@ def main():
         'decision_tree': (DecisionTreeClassifier(criterion="entropy",random_state=42), {
             'model__max_depth': [3, 5, 7],
             'model__min_samples_leaf': [1, 5, 10],
-            'model__class_weight': [None, 'balanced'],
+            'model__class_weight': [None, 'balanced'], # balanced là để tăng trọng số của class ít hơn và giảm trọng số của class nhiều hơn --> giúp mô hình không bị thiên lệch về class nhiều hơn
         }),
         'svm': (SVC(), {
             'model__kernel': ['linear', 'rbf'],
-            'model__C': [0.1, 1, 10],
+            'model__C': [0.1, 1, 10], #mức phạt khi vi phạm, càng nhỏ thì mô hình càng mềm dẻo
             'model__class_weight': [None, 'balanced'],
         }),
     }
@@ -141,8 +141,6 @@ def main():
             best = clone(pipeline.set_params(**params)).fit(x_train, y_train)
             configurations[name, metric] = (params, best)
             pred = best.predict(x_test)
-            score = (best.predict_proba(x_test)[:, 1] if name == 'decision_tree'
-                     else best.decision_function(x_test))
             use_outliers = params['outliers'] != 'passthrough'
             train_rows = len(filter_outliers(x_train, y_train)[0]) if use_outliers else len(x_train)
 
@@ -160,7 +158,6 @@ def main():
                 'precision_test': precision_score(y_test, pred, zero_division=0),
                 'recall_test': recall_score(y_test, pred),
                 'f1_test': f1_score(y_test, pred, zero_division=0),
-                'roc_auc_test': roc_auc_score(y_test, score),
             })
 
     results = pd.DataFrame(rows)
